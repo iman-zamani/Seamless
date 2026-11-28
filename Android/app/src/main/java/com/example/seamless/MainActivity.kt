@@ -1,31 +1,36 @@
 package com.example.seamless
 
 import android.Manifest
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.example.seamless.ui.theme.SeamlessTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TransferManager.init(this)
+        TransferService.ensureChannels(this)
 
-        // Request necessary permissions dynamically
-        val permissions = mutableListOf(Manifest.permission.ACCESS_WIFI_STATE)
+        // Runtime permissions. The background service is NOT started here any more —
+        // it only runs while something is actually being sent or received.
+        val wanted = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            wanted.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        ActivityCompat.requestPermissions(this, permissions.toTypedArray(), 1)
-
-        // Start Foreground Service
-        val intent = Intent(this, TransferService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            // Android 9 and older need this to save received files into Downloads.
+            wanted.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+        val missing = wanted.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1)
         }
 
         setContent {
@@ -33,5 +38,15 @@ class MainActivity : ComponentActivity() {
                 SeamlessApp()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        TransferManager.appInForeground = true
+    }
+
+    override fun onStop() {
+        TransferManager.appInForeground = false
+        super.onStop()
     }
 }

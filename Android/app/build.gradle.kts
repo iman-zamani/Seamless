@@ -11,10 +11,38 @@ android {
 
     defaultConfig {
         applicationId = "com.example.seamless"
-        minSdk = 26
+        // Android 5.0+. (Was 26 / Android 8.0, which locked out older phones.)
+        minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "0.1.4"
+    }
+
+    // The release APK used to be built UNSIGNED (no signingConfig), and Android refuses
+    // to install unsigned APKs. Sign with the CI keystore when it is provided, otherwise
+    // fall back to the debug key so the APK is always installable.
+    val releaseKeystore = file("release.keystore")
+    val hasReleaseKey = releaseKeystore.exists() && releaseKeystore.length() > 0 &&
+        !System.getenv("SIGNING_STORE_PASSWORD").isNullOrEmpty()
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+                enableV1Signing = true // needed for Android 5/6
+                enableV2Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+        }
     }
 
     buildFeatures {

@@ -2,6 +2,7 @@ package com.example.seamless
 
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -11,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +22,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -88,7 +97,9 @@ fun SeamlessApp() {
                     fontSize = 16.sp,
                     modifier = Modifier
                         .clickable {
-                            TransferManager.stopEverything()
+                            // Leaving the sending screen cancels the send; leaving the
+                            // receive screen stops receive mode (see ReceiveScreen).
+                            if (currentRoute?.startsWith("sending") == true) TransferManager.cancelSending()
                             navController.popBackStack("menu", false)
                         }
                         .padding(vertical = 4.dp, horizontal = 4.dp) // Added padding to make it easier to tap
@@ -105,7 +116,7 @@ fun SeamlessApp() {
                 composable("sending/{ip}/{name}") { backStackEntry ->
                     SendingProgressScreen(
                         ip = backStackEntry.arguments?.getString("ip") ?: "",
-                        name = backStackEntry.arguments?.getString("name") ?: "",
+                        name = Uri.decode(backStackEntry.arguments?.getString("name") ?: ""),
                         navController = navController
                     )
                 }
@@ -133,8 +144,8 @@ fun CircularProgress(progress: Float, size: Dp = 26.dp) {
     }
 }
 
-// Ensure you maintain selected files in memory across navigation during the flow
-var globalSelectedUris = listOf<Uri>()
+// Selected files kept in memory across navigation during the flow (resolved once, off the main thread)
+var globalSelectedFiles = listOf<PickedFile>()
 
 @Composable
 fun MenuScreen(navController: androidx.navigation.NavController) {
@@ -163,10 +174,18 @@ fun MenuScreen(navController: androidx.navigation.NavController) {
 @Composable
 fun SelectFilesScreen(navController: androidx.navigation.NavController) {
     val context = LocalContext.current
-    var uris by remember { mutableStateOf(globalSelectedUris) }
+    val coroutineScope = rememberCoroutineScope()
+    var files by remember { mutableStateOf(globalSelectedFiles) }
+    var loading by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { result ->
-        uris = result
-        globalSelectedUris = result
+        if (result.isEmpty()) return@rememberLauncherForActivityResult
+        loading = true
+        coroutineScope.launch {
+            val resolved = withContext(Dispatchers.IO) { result.map { TransferManager.resolveFile(context, it) } }
+            files = resolved
+            globalSelectedFiles = resolved
+            loading = false
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -177,16 +196,17 @@ fun SelectFilesScreen(navController: androidx.navigation.NavController) {
         }
 
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 10.dp).background(Color(0xFF111111))) {
-            items(uris) { uri ->
-                val name = TransferManager.getFileName(context, uri)
-                val size = TransferManager.getFileSize(context, uri) / (1024f * 1024f)
-                Text(text = "📄 $name (${"%.2f".format(size)} MB)", color = TextColor, modifier = Modifier.padding(8.dp))
+            if (loading) {
+                item { Text("Reading files…", color = MutedText, modifier = Modifier.padding(8.dp)) }
+            }
+            items(files) { f ->
+                Text(text = "📄 ${f.name} (${TransferManager.formatSize(f.size)})", color = TextColor, modifier = Modifier.padding(8.dp))
             }
         }
 
         Button(
             onClick = { navController.navigate("select_device") },
-            enabled = uris.isNotEmpty(),
+            enabled = files.isNotEmpty() && !loading,
             modifier = Modifier.fillMaxWidth().height(50.dp),
             colors = ButtonDefaults.buttonColors(containerColor = PrimaryPurple)
         ) { Text("Next: Select Device →") }
@@ -195,15 +215,19 @@ fun SelectFilesScreen(navController: androidx.navigation.NavController) {
 
 @Composable
 fun SelectDeviceScreen(navController: androidx.navigation.NavController) {
-    val context = LocalContext.current
     val peers by TransferManager.peers.collectAsState()
 
-    LaunchedEffect(Unit) { TransferManager.scanNetwork(context) }
+    // Hold a multicast lock while discovering — otherwise many phones silently drop broadcast replies.
+    DisposableEffect(Unit) {
+        TransferManager.acquireDiscoveryLock()
+        TransferManager.scanNetwork()
+        onDispose { TransferManager.releaseDiscoveryLock() }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("STEP 2: Select Destination", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextColor)
         Spacer(modifier = Modifier.height(10.dp))
-        Button(onClick = { TransferManager.scanNetwork(context) }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222222))) {
+        Button(onClick = { TransferManager.scanNetwork() }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222222))) {
             Text("↻ Refresh Network Scan")
         }
 
@@ -213,7 +237,7 @@ fun SelectDeviceScreen(navController: androidx.navigation.NavController) {
             }
             items(peers.entries.toList()) { (ip, name) ->
                 Button(
-                    onClick = { navController.navigate("sending/$ip/$name") },
+                    onClick = { navController.navigate("sending/$ip/${Uri.encode(name)}") },
                     modifier = Modifier.fillMaxWidth().padding(5.dp).height(60.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A1A1A)),
                     shape = RoundedCornerShape(8.dp)
@@ -228,17 +252,31 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
     val context = LocalContext.current
     val overallProgress by TransferManager.overallProgress.collectAsState()
     val fileProgress by TransferManager.fileProgress.collectAsState()
+    val files = remember { globalSelectedFiles }
 
     LaunchedEffect(Unit) {
-        TransferManager.sendFiles(
-            context = context, targetIp = ip, uris = globalSelectedUris,
-            onComplete = {
+        TransferManager.startSending(ip, name, files)
+        // Wait for this send to finish (works even if the app was in the background meanwhile).
+        when (val result = TransferManager.sendState.first { it.isFinished }) {
+            is SendState.Done -> {
                 Toast.makeText(context, "All files sent successfully!", Toast.LENGTH_SHORT).show()
+                globalSelectedFiles = emptyList()
                 navController.popBackStack("menu", false)
-            },
-            onError = { Toast.makeText(context, "Error: $it", Toast.LENGTH_LONG).show() }
-        )
+            }
+            is SendState.Failed -> {
+                Toast.makeText(context, "Error: ${result.message}", Toast.LENGTH_LONG).show()
+                navController.popBackStack("select_device", false)
+            }
+            else -> { /* cancelled: the cancel handler already navigated */ }
+        }
+        TransferManager.acknowledgeSend()
     }
+
+    val cancel = {
+        TransferManager.cancelSending()
+        navController.popBackStack("menu", false)
+    }
+    BackHandler { cancel() }
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Sending to $name...", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextColor)
@@ -246,22 +284,18 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
         LinearProgressIndicator(progress = overallProgress, color = PrimaryPurple, trackColor = Color(0xFF222222), modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp))
 
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF111111)).padding(10.dp)) {
-            items(globalSelectedUris) { uri ->
-                val fName = TransferManager.getFileName(context, uri)
-                val prog = fileProgress[fName] ?: 0f
+            itemsIndexed(files) { index, f ->
+                val prog = fileProgress.getOrNull(index) ?: 0f
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                     CircularProgress(progress = prog)
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text(fName, color = TextColor, maxLines = 1)
+                    Text(f.name, color = TextColor, maxLines = 1)
                 }
             }
         }
 
         Button(
-            onClick = {
-                TransferManager.cancelTransfer = true
-                navController.popBackStack("menu", false)
-            },
+            onClick = { cancel() },
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0392B))
         ) { Text("Cancel Transfer") }
     }
@@ -269,19 +303,36 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
 
 @Composable
 fun ReceiveScreen() {
-    val overallProgress by TransferManager.overallProgress.collectAsState()
+    val overallProgress by TransferManager.receiveProgress.collectAsState()
     val status by TransferManager.transferStatus.collectAsState()
     val logs by TransferManager.logs.collectAsState()
+    val receiving by TransferManager.isReceiving.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val ips = remember { TransferManager.getLocalIps() }
 
-    LaunchedEffect(Unit) {
-        TransferManager.startBroadcasting()
-        TransferManager.startTcpServer()
+    // Receive mode is on while this screen is shown. If it was auto-stopped in the
+    // background (after a transfer finished), it restarts when the user comes back.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) TransferManager.startReceiving()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            TransferManager.stopReceiving()
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("📡", fontSize = 40.sp)
-        Text("Awaiting Transmissions...", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = PrimaryPurple)
-        Text("Visible as: ${TransferManager.username}\n\nYour IP: ${TransferManager.getLocalIp()}", color = MutedText, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 10.dp))
+        Text(
+            if (receiving) "Awaiting Transmissions..." else "Receiving paused",
+            fontSize = 20.sp, fontWeight = FontWeight.Bold, color = PrimaryPurple
+        )
+        Text(
+            "Visible as: ${TransferManager.username}\n\nYour IP: ${ips.joinToString(", ")}",
+            color = MutedText, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 10.dp)
+        )
 
         LinearProgressIndicator(progress = overallProgress, color = PrimaryPurple, trackColor = Color(0xFF222222), modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp))
         Text(status, color = TextColor)

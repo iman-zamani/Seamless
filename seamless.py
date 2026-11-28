@@ -24,8 +24,13 @@ from pathlib import Path
 
 UDP_PORT = 5000
 TCP_PORT = 5001
-BUFFER_SIZE = 1024 * 64
+BUFFER_SIZE = 1024 * 1024      # 1 MB chunks (was 64 KB)
 SEPARATOR = "<SEPARATOR>"
+UI_UPDATE_INTERVAL = 0.1        # seconds between progress-bar refreshes
+
+# Updating the Tk widgets for every network chunk flooded the UI thread with
+# thousands of callbacks per second and was the main cause of slow transfers.
+# Progress is now refreshed at most every UI_UPDATE_INTERVAL seconds.
 
 # --- FUTURISTIC THEME COLORS ---
 BG_COLOR = "#050505"
@@ -60,7 +65,7 @@ class CircularProgress(ctk.CTkCanvas):
             # Bright purple progress ring
             angle = int(360 * progress)
             if angle > 0:
-                self.create_arc(pad, pad, self.size-pad, self.size-pad, start=90, extent=-angle, 
+                self.create_arc(pad, pad, self.size-pad, self.size-pad, start=90, extent=-angle,
                                 outline=HOVER_PURPLE, width=3, style="arc")
 
 
@@ -70,9 +75,9 @@ class SeamlessApp(ctk.CTk):
         self.title("Seamless Desktop")
         self.geometry("650x650")
         self.configure(fg_color=BG_COLOR)
-        
+
         self.username = f"User_{os.getpid()}"
-        self.peers = {} 
+        self.peers = {}
         self.selected_files = []
         self.server_running = False
         self.current_state = "menu" # Tracks where the back button should go
@@ -82,36 +87,36 @@ class SeamlessApp(ctk.CTk):
         # --- HEADER & NAVIGATION ---
         self.header_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.header_frame.pack(fill="x", padx=20, pady=(20, 0))
-        
-        self.btn_back = ctk.CTkButton(self.header_frame, text="← Back", width=60, 
+
+        self.btn_back = ctk.CTkButton(self.header_frame, text="← Back", width=60,
                                       fg_color="transparent", hover_color="#1A1A1A",
                                       text_color=MUTED_TEXT, font=("Arial", 14, "bold"),
                                       command=self.handle_back_button)
         self.btn_back.pack(side="left")
-        self.btn_back.pack_forget() 
+        self.btn_back.pack_forget()
 
-        self.lbl_title = ctk.CTkLabel(self.header_frame, text="SEAMLESS", 
+        self.lbl_title = ctk.CTkLabel(self.header_frame, text="SEAMLESS",
                                       font=("Arial Black", 24), text_color=PRIMARY_PURPLE)
         self.lbl_title.pack(side="left", padx=20)
-        
-        self.btn_update_user = ctk.CTkButton(self.header_frame, text="Set", width=40, 
+
+        self.btn_update_user = ctk.CTkButton(self.header_frame, text="Set", width=40,
                                              fg_color=PRIMARY_PURPLE, hover_color=HOVER_PURPLE,
                                              command=self.update_username)
         self.btn_update_user.pack(side="right")
 
-        self.entry_username = ctk.CTkEntry(self.header_frame, width=130, 
+        self.entry_username = ctk.CTkEntry(self.header_frame, width=130,
                                            fg_color="#111111", border_color=PRIMARY_PURPLE,
                                            placeholder_text="Username")
         self.entry_username.insert(0, self.username)
         self.entry_username.pack(side="right", padx=10)
-        
+
         # --- MAIN CONTENT AREA ---
         self.main_frame = ctk.CTkFrame(self, fg_color=FRAME_COLOR, corner_radius=15)
         self.main_frame.pack(fill="both", expand=True, padx=20, pady=20)
 
         # Start background UDP listener for discovery
         threading.Thread(target=self.udp_listener, daemon=True).start()
-        
+
         self.show_menu()
 
     # --- NETWORKING HELPERS ---
@@ -126,22 +131,37 @@ class SeamlessApp(ctk.CTk):
             return "127.0.0.1"
 
     def get_all_interfaces(self):
+        ips = []
         try:
-            return socket.gethostbyname_ex(socket.gethostname())[2]
-        except:
-            return [self.get_local_ip()]
+            ips.extend(socket.gethostbyname_ex(socket.gethostname())[2])
+        except Exception:
+            pass
+        # On many Linux machines the hostname only resolves to 127.0.1.1, which left
+        # discovery with no interface to broadcast on. Always include the routed IP.
+        ips.append(self.get_local_ip())
+        seen = []
+        for ip in ips:
+            if ip not in seen and not ip.startswith("127."):
+                seen.append(ip)
+        return seen or ["127.0.0.1"]
 
     def send_broadcast_packet(self, message):
-        interfaces = self.get_all_interfaces()
-        for ip in interfaces:
-            if ip.startswith("127."): 
+        for ip in self.get_all_interfaces():
+            if ip.startswith("127."):
                 continue
+            # Limited broadcast plus the usual /24 subnet broadcast (some routers and
+            # phones only pass one of the two).
+            targets = ["255.255.255.255", ip.rsplit(".", 1)[0] + ".255"]
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                    s.bind((ip, 0)) 
-                    s.sendto(message, ('255.255.255.255', UDP_PORT))
-            except:
+                    s.bind((ip, 0))
+                    for target in targets:
+                        try:
+                            s.sendto(message, (target, UDP_PORT))
+                        except OSError:
+                            pass
+            except Exception:
                 pass
 
     def update_username(self):
@@ -166,14 +186,14 @@ class SeamlessApp(ctk.CTk):
     def cancel_receiving(self):
         # If there are active transfers, ask for confirmation
         if self.active_receive_sockets:
-            confirm = messagebox.askyesno("Cancel Receiving", 
+            confirm = messagebox.askyesno("Cancel Receiving",
                                           "Files are currently being received.\nAre you sure you want to cancel?")
             if not confirm:
                 return
-        
+
         # Shut down the server flag
         self.server_running = False
-        
+
         # Force close all active client sockets to break any blocked recv() calls
         for sock in self.active_receive_sockets:
             try:
@@ -181,7 +201,7 @@ class SeamlessApp(ctk.CTk):
             except Exception:
                 pass
         self.active_receive_sockets.clear()
-        
+
         self.show_menu()
 
     def update_navigation(self, state):
@@ -196,17 +216,17 @@ class SeamlessApp(ctk.CTk):
         self.server_running = False
         self.cancel_transfer = False
         self.update_navigation("menu")
-        
+
         lbl_welcome = ctk.CTkLabel(self.main_frame, text="What would you like to do?", font=("Arial", 18))
         lbl_welcome.pack(pady=(60, 40))
 
-        btn_send = ctk.CTkButton(self.main_frame, text="SEND FILES", width=250, height=70, 
-                                 font=("Arial", 16, "bold"), fg_color=PRIMARY_PURPLE, 
+        btn_send = ctk.CTkButton(self.main_frame, text="SEND FILES", width=250, height=70,
+                                 font=("Arial", 16, "bold"), fg_color=PRIMARY_PURPLE,
                                  hover_color=HOVER_PURPLE, command=self.show_select_files_ui)
         btn_send.pack(pady=10)
-        
-        btn_receive = ctk.CTkButton(self.main_frame, text="RECEIVE FILES", width=250, height=70, 
-                                    font=("Arial", 16, "bold"), fg_color="transparent", 
+
+        btn_receive = ctk.CTkButton(self.main_frame, text="RECEIVE FILES", width=250, height=70,
+                                    font=("Arial", 16, "bold"), fg_color="transparent",
                                     border_width=2, border_color=PRIMARY_PURPLE, hover_color="#1A1A1A",
                                     command=self.show_receive_ui)
         btn_receive.pack(pady=20)
@@ -216,19 +236,19 @@ class SeamlessApp(ctk.CTk):
     def show_select_files_ui(self):
         self.clear_main_frame()
         self.update_navigation("select_files")
-        
+
         lbl_title = ctk.CTkLabel(self.main_frame, text="STEP 1: Choose Files", font=("Arial", 20, "bold"))
         lbl_title.pack(pady=(20, 10))
 
-        btn_select = ctk.CTkButton(self.main_frame, text="+ Browse Files", 
+        btn_select = ctk.CTkButton(self.main_frame, text="+ Browse Files",
                                    fg_color="#222222", hover_color="#333333", command=self.select_files)
         btn_select.pack(pady=10)
 
         self.file_list_scroll = ctk.CTkScrollableFrame(self.main_frame, fg_color="#111111")
         self.file_list_scroll.pack(fill="both", expand=True, padx=30, pady=10)
-        
+
         self.btn_next = ctk.CTkButton(self.main_frame, text="Next: Select Device →", height=40,
-                                      fg_color=PRIMARY_PURPLE, hover_color=HOVER_PURPLE, 
+                                      fg_color=PRIMARY_PURPLE, hover_color=HOVER_PURPLE,
                                       state="disabled", command=self.show_select_device_ui)
         self.btn_next.pack(pady=20, padx=30, fill="x")
 
@@ -243,7 +263,7 @@ class SeamlessApp(ctk.CTk):
     def refresh_file_list_ui(self):
         for widget in self.file_list_scroll.winfo_children():
             widget.destroy()
-            
+
         if self.selected_files:
             self.btn_next.configure(state="normal")
             for f in self.selected_files:
@@ -258,17 +278,17 @@ class SeamlessApp(ctk.CTk):
     def show_select_device_ui(self):
         self.clear_main_frame()
         self.update_navigation("select_device")
-        
+
         lbl_title = ctk.CTkLabel(self.main_frame, text="STEP 2: Select Destination", font=("Arial", 20, "bold"))
         lbl_title.pack(pady=(20, 10))
 
-        btn_scan = ctk.CTkButton(self.main_frame, text="↻ Refresh Network Scan", 
+        btn_scan = ctk.CTkButton(self.main_frame, text="↻ Refresh Network Scan",
                                  fg_color="#222222", hover_color="#333333", command=self.scan_network)
         btn_scan.pack(pady=10)
 
         self.device_list_frame = ctk.CTkScrollableFrame(self.main_frame, fg_color="#111111")
         self.device_list_frame.pack(fill="both", expand=True, padx=30, pady=10)
-        
+
         self.scan_network()
 
     # Page 3: Sending Progress
@@ -276,15 +296,15 @@ class SeamlessApp(ctk.CTk):
         self.clear_main_frame()
         self.update_navigation("sending")
         self.cancel_transfer = False # Reset flag when entering page
-        
+
         lbl_title = ctk.CTkLabel(self.main_frame, text=f"Sending to {target_name}...", font=("Arial", 20, "bold"))
         lbl_title.pack(pady=(20, 10))
 
         # Overall Progress
         self.lbl_overall = ctk.CTkLabel(self.main_frame, text="Total Progress: 0%", font=("Arial", 14), text_color=MUTED_TEXT)
         self.lbl_overall.pack(pady=(5, 0))
-        
-        self.overall_progress_bar = ctk.CTkProgressBar(self.main_frame, width=400, height=10, 
+
+        self.overall_progress_bar = ctk.CTkProgressBar(self.main_frame, width=400, height=10,
                                                        progress_color=PRIMARY_PURPLE, fg_color="#222222")
         self.overall_progress_bar.set(0)
         self.overall_progress_bar.pack(pady=10)
@@ -298,11 +318,11 @@ class SeamlessApp(ctk.CTk):
         for f in self.selected_files:
             row_frame = ctk.CTkFrame(self.progress_scroll, fg_color="transparent")
             row_frame.pack(fill="x", pady=5)
-            
+
             # Use Grid geometry manager to strictly isolate UI elements into uncrossable columns
             row_frame.grid_columnconfigure(0, weight=0, minsize=40) # Locks the circle's cell width
             row_frame.grid_columnconfigure(1, weight=1) # Allows the text to take remaining space
-            
+
             # Column 0: Circular Progress Bar
             circ_prog = CircularProgress(row_frame, size=26, bg_color="#111111")
             circ_prog.grid(row=0, column=0, padx=(5, 5), sticky="w")
@@ -314,21 +334,21 @@ class SeamlessApp(ctk.CTk):
             lbl.grid(row=0, column=1, padx=(0, 10), sticky="w")
 
         # Cancel Button
-        self.btn_cancel = ctk.CTkButton(self.main_frame, text="Cancel Transfer", fg_color="#C0392B", 
-                                        hover_color="#922B21", font=("Arial", 14, "bold"), 
+        self.btn_cancel = ctk.CTkButton(self.main_frame, text="Cancel Transfer", fg_color="#C0392B",
+                                        hover_color="#922B21", font=("Arial", 14, "bold"),
                                         command=self.confirm_cancel)
         self.btn_cancel.pack(pady=(10, 20))
-            
+
         # Start thread
         threading.Thread(target=self.process_send_files, args=(target_ip,), daemon=True).start()
 
     def confirm_cancel(self):
-        confirm = messagebox.askyesno("Cancel Transfer", 
+        confirm = messagebox.askyesno("Cancel Transfer",
                                       "Are you sure you want to abort?\nPartial files may remain on the receiver's device.")
         if confirm:
             self.cancel_transfer = True
             self.btn_cancel.configure(state="disabled", text="Cancelling...")
-            
+
             # kill the active socket to break any blocked network calls
             if hasattr(self, 'active_socket') and self.active_socket:
                 try:
@@ -339,48 +359,56 @@ class SeamlessApp(ctk.CTk):
     # --- SENDING LOGIC (THREADED) ---
     def process_send_files(self, target_ip):
         try:
-            total_bytes_to_send = sum(os.path.getsize(f) for f in self.selected_files)
+            total_bytes_to_send = sum(os.path.getsize(f) for f in self.selected_files) or 1
             total_bytes_sent = 0
+            last_ui = 0.0
+
+            def push_progress(widget, file_prog, overall_prog):
+                widget.set(file_prog)
+                self.overall_progress_bar.set(overall_prog)
+                self.lbl_overall.configure(text=f"Total Progress: {int(overall_prog * 100)}%")
 
             for filepath in self.selected_files:
                 if self.cancel_transfer:
                     break
-                
+
                 filesize = os.path.getsize(filepath)
                 filename = os.path.basename(filepath)
-                
+
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 self.active_socket = s    # Store reference for the cancel button
                 s.settimeout(10.0)        # Timeout if receiver stops responding for 10s
-                
-                s.connect((target_ip, TCP_PORT))
-                s.send(f"{filename}{SEPARATOR}{filesize}\n".encode())
-                
-                file_bytes_sent = 0
-                circ_widget = self.file_progress_widgets[filepath]
+                try:
+                    s.connect((target_ip, TCP_PORT))
+                    s.sendall(f"{filename}{SEPARATOR}{filesize}\n".encode())
 
-                with open(filepath, "rb") as f:
-                    while True:
-                        if self.cancel_transfer:
-                            break
-                        
-                        bytes_read = f.read(BUFFER_SIZE)
-                        if not bytes_read: break
-                        s.sendall(bytes_read)
-                        
-                        file_bytes_sent += len(bytes_read)
-                        total_bytes_sent += len(bytes_read)
-                        
-                        file_prog = file_bytes_sent / filesize
-                        overall_prog = total_bytes_sent / total_bytes_to_send
-                        
-                        self.after(0, circ_widget.set, file_prog)
-                        self.after(0, self.overall_progress_bar.set, overall_prog)
-                        self.after(0, lambda txt=f"Total Progress: {int(overall_prog*100)}%": self.lbl_overall.configure(text=txt)) 
+                    file_bytes_sent = 0
+                    circ_widget = self.file_progress_widgets[filepath]
 
-                s.close()
+                    with open(filepath, "rb") as f:
+                        while file_bytes_sent < filesize:
+                            if self.cancel_transfer:
+                                break
+                            # socket.sendfile() uses the OS zero-copy path where available
+                            # (Linux/macOS) and falls back to send() elsewhere.
+                            sent = s.sendfile(f, offset=file_bytes_sent,
+                                              count=min(BUFFER_SIZE * 4, filesize - file_bytes_sent))
+                            if not sent:
+                                break
+                            file_bytes_sent += sent
+                            total_bytes_sent += sent
+
+                            now = time.monotonic()
+                            if now - last_ui >= UI_UPDATE_INTERVAL:
+                                last_ui = now
+                                self.after(0, push_progress, circ_widget,
+                                           file_bytes_sent / filesize,
+                                           total_bytes_sent / total_bytes_to_send)
+                finally:
+                    s.close()
+
                 if not self.cancel_transfer:
-                    self.after(0, circ_widget.set, 1.0) 
+                    self.after(0, push_progress, circ_widget, 1.0, total_bytes_sent / total_bytes_to_send)
 
             if self.cancel_transfer:
                 self.after(0, self.show_cancelled_and_return)
@@ -400,7 +428,7 @@ class SeamlessApp(ctk.CTk):
         messagebox.showinfo("Success", "All files sent successfully!")
         self.selected_files = [] # Clear queue
         self.show_menu()
-        
+
     def show_cancelled_and_return(self):
         messagebox.showinfo("Cancelled", "File transfer was aborted.")
         self.selected_files = []
@@ -411,33 +439,33 @@ class SeamlessApp(ctk.CTk):
         self.clear_main_frame()
         self.update_navigation("receive")
         self.server_running = True
-        
+
         lbl_anim = ctk.CTkLabel(self.main_frame, text="📡", font=("Arial", 40))
         lbl_anim.pack(pady=(20, 0))
 
         lbl = ctk.CTkLabel(self.main_frame, text="Awaiting Transmissions...", font=("Arial", 20, "bold"), text_color=PRIMARY_PURPLE)
         lbl.pack(pady=(5, 10))
-        
+
         # Display all local IPs nicely
         ips = [ip for ip in self.get_all_interfaces() if not ip.startswith("127.")]
         if not ips: ips = ["127.0.0.1 (Local Only)"]
         ip_display = "\n".join([f"• {ip}" for ip in ips])
 
-        lbl_sub = ctk.CTkLabel(self.main_frame, text=f"Visible as: {self.username}\n\nYour IP Addresses:\n{ip_display}", 
+        lbl_sub = ctk.CTkLabel(self.main_frame, text=f"Visible as: {self.username}\n\nYour IP Addresses:\n{ip_display}",
                                text_color=MUTED_TEXT, justify="center")
         lbl_sub.pack(pady=10)
 
-        self.receive_progress = ctk.CTkProgressBar(self.main_frame, width=400, height=10, 
+        self.receive_progress = ctk.CTkProgressBar(self.main_frame, width=400, height=10,
                                                    progress_color=PRIMARY_PURPLE, fg_color="#222222")
         self.receive_progress.set(0)
         self.receive_progress.pack(pady=20)
-        
+
         self.lbl_status = ctk.CTkLabel(self.main_frame, text="Standing by...", font=("Arial", 14))
         self.lbl_status.pack()
 
         self.log_box = ctk.CTkTextbox(self.main_frame, height=150, fg_color="#111111", text_color=MUTED_TEXT)
         self.log_box.pack(fill="both", expand=True, padx=30, pady=20)
-        
+
         threading.Thread(target=self.udp_broadcaster, daemon=True).start()
         threading.Thread(target=self.tcp_server, daemon=True).start()
 
@@ -461,21 +489,21 @@ class SeamlessApp(ctk.CTk):
         except Exception as e:
             print(f"Failed to bind UDP: {e}")
             return
-        
+
         while True:
             try:
                 data, addr = sock.recvfrom(1024)
                 msg = data.decode()
-                
+
                 if msg.startswith("HERE:"):
                     name = msg.split(":")[1]
                     self.peers[addr[0]] = name
                     self.after(0, self.update_peer_list)
-                        
+
                 elif msg.startswith("DISCOVER"):
                     if self.server_running:
-                        rs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        rs.sendto(f"HERE:{self.username}".encode(), (addr[0], UDP_PORT))
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rs:
+                            rs.sendto(f"HERE:{self.username}".encode(), (addr[0], UDP_PORT))
             except:
                 pass
 
@@ -520,75 +548,122 @@ class SeamlessApp(ctk.CTk):
                 break
         server_socket.close()
 
+    @staticmethod
+    def sanitize_filename(raw):
+        """Strip any path the sender put in the name so files can't escape Downloads."""
+        name = raw.replace("\\", "/").split("/")[-1]
+        name = "".join(c for c in name if c >= " " and c not in '<>:"|?*').strip().lstrip(".")
+        return name[:200] or "received_file"
+
+    @staticmethod
+    def unique_path(folder, filename):
+        """Don't overwrite an existing file: 'photo.jpg' -> 'photo (1).jpg'."""
+        path = folder / filename
+        stem, suffix = path.stem, path.suffix
+        i = 1
+        while path.exists():
+            path = folder / f"{stem} ({i}){suffix}"
+            i += 1
+        return path
+
+    def _ui_alive(self, attr):
+        return self.server_running and hasattr(self, attr) and getattr(self, attr).winfo_exists()
+
+    def _log(self, text):
+        if self._ui_alive("log_box"):
+            self.log_box.insert("end", text)
+
+    def _set_receive_progress(self, progress, status):
+        if self._ui_alive("receive_progress"):
+            self.receive_progress.set(progress)
+        if self._ui_alive("lbl_status"):
+            self.lbl_status.configure(text=status)
+
     def handle_incoming_file(self, client_socket):
         self.active_receive_sockets.append(client_socket)
         save_path = None
-        
+        complete = False
+
         try:
             client_socket.settimeout(10.0)
-            header_bytes = b""
-            while True:
-                if not self.server_running: return # Exit if cancelled during header read
-                b = client_socket.recv(1)
-                if b == b'\n': break
-                header_bytes += b
-            
-            header = header_bytes.decode()
-            filename, filesize = header.split(SEPARATOR)
+
+            # Read the header line. Read in chunks (not 1 byte per recv) and keep
+            # whatever file data arrived in the same packet.
+            buf = b""
+            while b"\n" not in buf:
+                if not self.server_running:
+                    return
+                chunk = client_socket.recv(4096)
+                if not chunk:
+                    return  # sender disconnected (previously this spun forever)
+                buf += chunk
+                if len(buf) > 8192:
+                    return  # not our protocol
+            header_bytes, leftover = buf.split(b"\n", 1)
+
+            raw_name, filesize = header_bytes.decode("utf-8", errors="replace").split(SEPARATOR)
+            filename = self.sanitize_filename(raw_name)
             filesize = int(filesize)
-            
-            # Check if UI still exists before updating
-            if self.server_running and hasattr(self, 'log_box') and self.log_box.winfo_exists():
-                self.after(0, self.log_box.insert, "end", f"↓ Incoming: {filename} ({(filesize/1024/1024):.2f} MB)\n")
-                self.after(0, self.receive_progress.set, 0)
-            
+
+            self.after(0, self._log, f"↓ Incoming: {filename} ({(filesize/1024/1024):.2f} MB)\n")
+            self.after(0, self._set_receive_progress, 0, f"Receiving {filename}: 0%")
+
             downloads_path = Path.home() / "Downloads"
             downloads_path.mkdir(parents=True, exist_ok=True)
-            save_path = downloads_path / filename
-            
-            received_total = 0
-            with open(save_path, "wb") as f:
-                while received_total < filesize:
-                    if not self.server_running: 
-                        break # Break loop if user clicks Back
-                    
-                    bytes_read = client_socket.recv(BUFFER_SIZE)
-                    if not bytes_read: break
-                    f.write(bytes_read)
-                    received_total += len(bytes_read)
-                    
-                    # Safe UI progress update
-                    if self.server_running and hasattr(self, 'receive_progress') and self.receive_progress.winfo_exists():
-                        progress = received_total / filesize
-                        self.after(0, self.receive_progress.set, progress)
-                        
-                        # Update status label if it still exists
-                        if hasattr(self, 'lbl_status') and self.lbl_status.winfo_exists():
-                            self.after(0, lambda txt=f"Receiving {filename}: {int(progress*100)}%": self.lbl_status.configure(text=txt))
+            save_path = self.unique_path(downloads_path, filename)
 
-            # Transfer finished successfully
-            if self.server_running:
-                if hasattr(self, 'log_box') and self.log_box.winfo_exists():
-                    self.after(0, self.log_box.insert, "end", f"✓ Saved: {filename}\n")
-                    if hasattr(self, 'lbl_status') and self.lbl_status.winfo_exists():
-                        self.after(0, lambda: self.lbl_status.configure(text="Transfer Complete"))
-            else:
-                # Cleanup partial file if the transfer was aborted
-                if save_path and save_path.exists():
-                    try:
-                        save_path.unlink()
-                    except Exception:
-                        pass
+            received_total = 0
+            last_ui = 0.0
+            buffer = bytearray(BUFFER_SIZE)
+            view = memoryview(buffer)
+            with open(save_path, "wb", buffering=BUFFER_SIZE) as f:
+                if leftover:
+                    leftover = leftover[:filesize]
+                    f.write(leftover)
+                    received_total += len(leftover)
+
+                while received_total < filesize:
+                    if not self.server_running:
+                        break  # user clicked Back
+
+                    n = client_socket.recv_into(view, min(BUFFER_SIZE, filesize - received_total))
+                    if not n:
+                        break
+                    f.write(view[:n])
+                    received_total += n
+
+                    now = time.monotonic()
+                    if now - last_ui >= UI_UPDATE_INTERVAL:
+                        last_ui = now
+                        progress = received_total / filesize
+                        self.after(0, self._set_receive_progress, progress,
+                                   f"Receiving {filename}: {int(progress * 100)}%")
+
+            if not self.server_running:
+                return
+            if received_total < filesize:
+                raise ConnectionError("connection closed before the file was complete")
+
+            complete = True
+            self.after(0, self._set_receive_progress, 1.0, "Transfer Complete")
+            self.after(0, self._log, f"✓ Saved: {save_path.name}\n")
 
         except Exception as e:
             # Only show errors if we are still actually on the receive screen
-            if self.server_running and hasattr(self, 'log_box') and self.log_box.winfo_exists():
-                self.after(0, self.log_box.insert, "end", f"⚠ Error: {e}\n")
+            self.after(0, self._log, f"⚠ Error: {e}\n")
         finally:
             try:
                 client_socket.close()
-            except Exception: pass
-            
+            except Exception:
+                pass
+
+            # Cleanup partial file if the transfer was aborted or failed
+            if not complete and save_path and save_path.exists():
+                try:
+                    save_path.unlink()
+                except Exception:
+                    pass
+
             if client_socket in self.active_receive_sockets:
                 self.active_receive_sockets.remove(client_socket)
 

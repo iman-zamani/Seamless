@@ -14,7 +14,7 @@ Pre-compiled binaries are available for all major platforms. You can download th
 
 | Platform | Available Formats | Download Link |
 | :--- | :--- | :--- |
-| **Android** | `.apk` | [Download for Android](https://github.com/iman-zamani/seamless/releases/latest) |
+| **Android** | `.apk` (Android 5.0+) | [Download for Android](https://github.com/iman-zamani/seamless/releases/latest) |
 | **Windows** | `.exe` (x64) | [Download for Windows](https://github.com/iman-zamani/seamless/releases/latest) |
 | **macOS** | `.dmg` (Apple Silicon & Intel) | [Download for macOS](https://github.com/iman-zamani/seamless/releases/latest) |
 | **Linux** | `.deb`, `.rpm`, `.tar.gz` (x64/amd64) | [Download for Linux](https://github.com/iman-zamani/seamless/releases/latest) |
