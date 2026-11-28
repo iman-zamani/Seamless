@@ -27,8 +27,14 @@ jobs:
           java-version: '17'
 
       - name: Decode Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > app/release.keystore
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > app/release.keystore
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set - the APK will be signed with a throwaway debug key, so users must uninstall before updating to a properly signed build."
+          fi
 
       - name: Build Release APK
         env:
@@ -92,21 +98,26 @@ jobs:
   # ==========================================================
   build-macos:
     name: build-macos-${{ matrix.target_arch }}
-    runs-on: macos-14 # Uses Apple Silicon runner for both
+    # macos-14 was retired by GitHub on 2026-11-02. Build each architecture natively:
+    # macos-15-intel is the last Intel (x86_64) image (supported until ~Aug 2027),
+    # macos-15 is Apple Silicon (arm64).
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
           - target_arch: x86_64
-            python_arch: x64    # Runs in Rosetta Mode
+            runner: macos-15-intel
+            python_arch: x64
           - target_arch: arm64
-            python_arch: arm64  # Runs in Native Mode
+            runner: macos-15
+            python_arch: arm64
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11' # <--- FIXED: 3.11 works better with Rosetta
+          python-version: '3.11'
           architecture: ${{ matrix.python_arch }}
 
       - name: Install Dependencies
@@ -228,7 +239,7 @@ jobs:
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
           generate_release_notes: true
