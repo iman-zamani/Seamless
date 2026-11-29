@@ -20,6 +20,9 @@ import threading
 import os
 from tkinter import filedialog, messagebox
 import time
+import json
+import queue
+import uuid
 from pathlib import Path
 
 UDP_PORT = 5000
@@ -27,6 +30,22 @@ TCP_PORT = 5001
 BUFFER_SIZE = 1024 * 1024      # 1 MB chunks (was 64 KB)
 SEPARATOR = "<SEPARATOR>"
 UI_UPDATE_INTERVAL = 0.1        # seconds between progress-bar refreshes
+
+# --- Fast (v2) protocol: several persistent connections in parallel ---
+# A single TCP connection over Wi-Fi rarely fills the link, and a new connection per
+# file is slow for many small files. v2 opens FAST_STREAMS connections that stay open
+# and pull jobs from a shared queue; big files are split into FAST_CHUNK ranges that
+# the receiver writes at their offset. Each job is: JSON header line + raw bytes, and
+# the receiver answers "OK\n" when it is written. Every connection first "joins" its session
+# ({"s":..,"c":..,"t":..,"j":1} -> "OK") before taking work, so the receiver always knows how
+# many connections belong to a transfer. Old peers (no listener on FAST_PORT) automatically
+# get the original one-file-per-connection protocol on TCP_PORT.
+FAST_PORT = 5002
+FAST_STREAMS = 4
+FAST_CHUNK = 16 * 1024 * 1024
+FAST_SPLIT_THRESHOLD = 32 * 1024 * 1024
+FAST_READ_TIMEOUT = 120     # seconds idle while waiting for the next header / ack
+FAST_ABANDON_GRACE = 5      # seconds after a session's last connection closes before discarding
 
 # Updating the Tk widgets for every network chunk flooded the UI thread with
 # thousands of callbacks per second and was the main cause of slow transfers.
@@ -69,6 +88,32 @@ class CircularProgress(ctk.CTkCanvas):
                                 outline=HOVER_PURPLE, width=3, style="arc")
 
 
+
+def hard_close(sock):
+    """Close a socket AND wake up any thread blocked on it. A plain close() does not
+    interrupt a thread blocked in a makefile() reader, so shut the connection down first."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def format_speed(bytes_count, seconds):
+    if seconds <= 0:
+        return ""
+    return f"{bytes_count / seconds / (1024 * 1024):.1f} MB/s"
+
+
+def format_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+
 class SeamlessApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -84,6 +129,11 @@ class SeamlessApp(ctk.CTk):
         self.cancel_transfer = False # Flag for mid-transfer cancellation
         self.active_socket = None
         self.active_receive_sockets = []
+        self.fast_sessions = {}
+        self.fast_failed_ids = set()     # sessions that failed: refuse late chunks for them
+        self.fast_completed_ids = set()  # sessions that finished: don't restart them
+        self.fast_lock = threading.Lock()
+        self.rx_last_ui = 0.0
         # --- HEADER & NAVIGATION ---
         self.header_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.header_frame.pack(fill="x", padx=20, pady=(20, 0))
@@ -195,11 +245,8 @@ class SeamlessApp(ctk.CTk):
         self.server_running = False
 
         # Force close all active client sockets to break any blocked recv() calls
-        for sock in self.active_receive_sockets:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        for sock in list(self.active_receive_sockets):
+            hard_close(sock)
         self.active_receive_sockets.clear()
 
         self.show_menu()
@@ -349,15 +396,163 @@ class SeamlessApp(ctk.CTk):
             self.cancel_transfer = True
             self.btn_cancel.configure(state="disabled", text="Cancelling...")
 
-            # kill the active socket to break any blocked network calls
+            # kill the active socket(s) to break any blocked network calls
             if hasattr(self, 'active_socket') and self.active_socket:
                 try:
                     self.active_socket.close()
                 except Exception:
                     pass
+            for sock in list(getattr(self, "fast_send_sockets", [])):
+                hard_close(sock)
 
     # --- SENDING LOGIC (THREADED) ---
+    def probe_fast(self, target_ip):
+        """True if the receiver speaks the fast v2 protocol."""
+        try:
+            with socket.create_connection((target_ip, FAST_PORT), timeout=2):
+                return True
+        except OSError:
+            return False
+
     def process_send_files(self, target_ip):
+        if self.probe_fast(target_ip):
+            self.process_send_files_fast(target_ip)
+        else:
+            self.process_send_files_legacy(target_ip)
+
+    def process_send_files_fast(self, target_ip):
+        try:
+            self._process_send_files_fast(target_ip)
+        except Exception as e:  # e.g. a selected file was deleted
+            if self.cancel_transfer:
+                self.after(0, self.show_cancelled_and_return)
+            else:
+                self.after(0, lambda err=e: messagebox.showerror("Transfer Error", f"Transfer failed: {err}"))
+                self.after(0, self.show_menu)
+
+    def _process_send_files_fast(self, target_ip):
+        files = list(self.selected_files)
+        sizes = [os.path.getsize(f) for f in files]
+        total = sum(sizes)
+        session = uuid.uuid4().hex[:16]
+
+        jobs = queue.Queue()
+        job_count = 0
+        for i, size in enumerate(sizes):
+            if size < FAST_SPLIT_THRESHOLD:
+                jobs.put((i, 0, size)); job_count += 1
+            else:
+                for off in range(0, size, FAST_CHUNK):
+                    jobs.put((i, off, min(FAST_CHUNK, size - off))); job_count += 1
+
+        sent = [0] * len(files)
+        lock = threading.Lock()
+        errors = []
+        sockets = []
+        self.fast_send_sockets = sockets
+        state = {"done": False}
+        start = time.monotonic()
+
+        def close_all():
+            for sock in list(sockets):
+                hard_close(sock)
+
+        def worker():
+            try:
+                sock = socket.create_connection((target_ip, FAST_PORT), timeout=5)
+            except Exception as e:
+                if not self.cancel_transfer:
+                    errors.append(e)
+                    close_all()
+                return
+            sockets.append(sock)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(FAST_READ_TIMEOUT)
+                rfile = sock.makefile("rb")
+
+                def await_ok():
+                    ack = rfile.readline()
+                    if ack.strip() != b"OK":
+                        raise ConnectionError(ack.decode("utf-8", "replace").strip() or "receiver closed the connection")
+
+                # join the session before taking any job
+                join = json.dumps({"v": 2, "s": session, "c": len(files), "t": total, "j": 1})
+                sock.sendall(join.encode("utf-8") + b"\n")
+                await_ok()
+
+                while not self.cancel_transfer and not errors:
+                    try:
+                        i, off, length = jobs.get_nowait()
+                    except queue.Empty:
+                        break
+                    header = json.dumps({"v": 2, "s": session, "i": i, "c": len(files), "t": total,
+                                         "n": os.path.basename(files[i]), "z": sizes[i],
+                                         "o": off, "l": length})
+                    sock.sendall(header.encode("utf-8") + b"\n")
+                    if length:
+                        with open(files[i], "rb") as f:
+                            done = 0
+                            while done < length:
+                                if self.cancel_transfer:
+                                    raise ConnectionAbortedError("cancelled")
+                                n = sock.sendfile(f, offset=off + done,
+                                                  count=min(4 * 1024 * 1024, length - done))
+                                if not n:
+                                    raise IOError(f"{os.path.basename(files[i])} is shorter than expected")
+                                done += n
+                                with lock:
+                                    sent[i] += n
+                    await_ok()
+            except Exception as e:
+                if not self.cancel_transfer:
+                    errors.append(e)
+                    close_all()
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        def poll_ui():
+            try:
+                with lock:
+                    snapshot = list(sent)
+                done_bytes = sum(snapshot)
+                overall = done_bytes / total if total else 1.0
+                for idx, path in enumerate(files):
+                    widget = self.file_progress_widgets.get(path)
+                    if widget is not None and widget.winfo_exists():
+                        widget.set(snapshot[idx] / sizes[idx] if sizes[idx] else 1.0)
+                if self.overall_progress_bar.winfo_exists():
+                    self.overall_progress_bar.set(overall)
+                    speed = format_speed(done_bytes, time.monotonic() - start)
+                    self.lbl_overall.configure(text=f"Total Progress: {int(overall * 100)}%   •   {speed}")
+            except Exception:
+                return  # screen was closed
+            if not state["done"]:
+                self.after(int(UI_UPDATE_INTERVAL * 1000), poll_ui)
+
+        self.after(0, poll_ui)
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(FAST_STREAMS, job_count)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        state["done"] = True
+
+        if self.cancel_transfer:
+            self.after(0, self.show_cancelled_and_return)
+        elif errors:
+            err = errors[0]
+            self.after(0, lambda: messagebox.showerror("Transfer Error", f"Transfer failed: {err}"))
+            self.after(0, self.show_menu)
+        else:
+            elapsed = time.monotonic() - start
+            self.last_send_summary = f"{format_size(total)} in {elapsed:.1f} s ({format_speed(total, elapsed)})"
+            self.after(0, self.show_success_and_return)
+
+    def process_send_files_legacy(self, target_ip):
         try:
             total_bytes_to_send = sum(os.path.getsize(f) for f in self.selected_files) or 1
             total_bytes_sent = 0
@@ -425,7 +620,9 @@ class SeamlessApp(ctk.CTk):
                 self.after(0, self.show_menu)
 
     def show_success_and_return(self):
-        messagebox.showinfo("Success", "All files sent successfully!")
+        summary = getattr(self, "last_send_summary", "")
+        self.last_send_summary = ""
+        messagebox.showinfo("Success", "All files sent successfully!" + (f"\n\n{summary}" if summary else ""))
         self.selected_files = [] # Clear queue
         self.show_menu()
 
@@ -468,6 +665,7 @@ class SeamlessApp(ctk.CTk):
 
         threading.Thread(target=self.udp_broadcaster, daemon=True).start()
         threading.Thread(target=self.tcp_server, daemon=True).start()
+        threading.Thread(target=self.fast_tcp_server, daemon=True).start()
 
     # --- NETWORK DISCOVERY METHODS ---
     def scan_network(self):
@@ -527,6 +725,219 @@ class SeamlessApp(ctk.CTk):
                 btn.pack(pady=5, fill="x", padx=10)
 
     # --- RECEIVING LOGIC ---
+    def fast_tcp_server(self):
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            server_socket.bind(("0.0.0.0", FAST_PORT))
+            server_socket.listen(16)
+            server_socket.settimeout(1.0)
+        except Exception as e:
+            print(f"Fast TCP Bind Error: {e}")
+            return
+        while self.server_running:
+            try:
+                client, _ = server_socket.accept()
+                threading.Thread(target=self.handle_fast_connection, args=(client,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        server_socket.close()
+        # receive mode ended: discard anything half-received
+        with self.fast_lock:
+            sessions = list(self.fast_sessions.values())
+        for sess in sessions:
+            self._fast_fail(sess)
+
+    def _fast_fail(self, sess):
+        with sess["lock"]:
+            if sess["failed"]:
+                return
+            sess["failed"] = True
+            # Files another thread still has open are deleted by that thread when it closes
+            # them (Windows can't delete a file that is open).
+            closed_partials = [f for f in sess["files"].values() if not f["done"] and f["writers"] == 0]
+        for f in closed_partials:
+            self._delete_partial(f)
+        with self.fast_lock:
+            self.fast_sessions.pop(sess["id"], None)
+            self.fast_failed_ids.add(sess["id"])
+
+    @staticmethod
+    def _delete_partial(fs):
+        try:
+            fs["path"].unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"Could not remove partial file {fs['path']}: {e}")
+
+    def _fast_check_abandoned(self, sess):
+        """All connections of a session closed. Discard partial files if it never finished."""
+        complete = sess["completed"] >= sess["count"]
+        if complete or sess["failed"]:
+            with self.fast_lock:
+                self.fast_sessions.pop(sess["id"], None)
+                if complete and not sess["failed"]:
+                    self.fast_completed_ids.add(sess["id"])
+            if complete and not sess["failed"]:
+                elapsed = time.monotonic() - sess["start"]
+                summary = f"{format_size(sess['total'])} in {elapsed:.1f} s ({format_speed(sess['total'], elapsed)})"
+                self.after(0, self._set_receive_progress, 1.0, f"Transfer Complete — {summary}")
+            return
+
+        def later():
+            time.sleep(FAST_ABANDON_GRACE)
+            if sess["active"] == 0 and sess["completed"] < sess["count"]:
+                self._fast_fail(sess)
+        threading.Thread(target=later, daemon=True).start()
+
+    def _fast_refuse(self, conn, rfile, view, length, reason):
+        """Discard the job body first, then answer ERR (closing with unread data would reset
+        the connection and the sender would only see 'connection reset')."""
+        left = length
+        while left > 0:
+            n = rfile.readinto(view[:min(BUFFER_SIZE, left)])
+            if not n:
+                return
+            left -= n
+        conn.sendall(f"ERR {reason}\n".encode("utf-8"))
+
+    def handle_fast_connection(self, conn):
+        self.active_receive_sockets.append(conn)
+        sess = None
+        try:
+            conn.settimeout(FAST_READ_TIMEOUT)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            rfile = conn.makefile("rb", buffering=BUFFER_SIZE)
+            buffer = bytearray(BUFFER_SIZE)
+            view = memoryview(buffer)
+            while self.server_running:
+                line = rfile.readline(16384)
+                if not line:
+                    break  # sender finished (or this was just a probe)
+                if not line.endswith(b"\n"):
+                    raise ConnectionError("bad header")
+                h = json.loads(line)
+                sid, count, total = str(h["s"]), int(h["c"]), int(h["t"])
+                is_join = "j" in h
+                length = 0 if is_join else int(h["l"])
+                if length < 0:
+                    raise ConnectionError("bad range")
+
+                if sess is None:
+                    with self.fast_lock:
+                        if sid in self.fast_failed_ids:
+                            state = "failed"
+                        elif sid in self.fast_completed_ids:
+                            state = "complete"
+                        else:
+                            state = "joined"
+                            sess = self.fast_sessions.get(sid)
+                            if sess is None:
+                                sess = {"id": sid, "count": count, "total": total, "files": {},
+                                        "received": 0, "completed": 0, "active": 0, "failed": False,
+                                        "lock": threading.Lock(), "start": time.monotonic()}
+                                self.fast_sessions[sid] = sess
+                            sess["active"] += 1
+                    if state == "complete" and is_join:
+                        conn.sendall(b"OK\n")  # spare connection after everything arrived
+                        continue
+                    if state != "joined":
+                        self._fast_refuse(conn, rfile, view, length,
+                                          "transfer aborted" if state == "failed" else "transfer already finished")
+                        break
+                elif sess["id"] != sid:
+                    raise ConnectionError("mixed sessions on one connection")
+                if sess["failed"]:
+                    self._fast_refuse(conn, rfile, view, length, "transfer aborted")
+                    break
+                if is_join:
+                    conn.sendall(b"OK\n")
+                    continue
+
+                index, name, size, offset = int(h["i"]), str(h["n"]), int(h["z"]), int(h["o"])
+                if offset < 0 or offset + length > size:
+                    raise ConnectionError("bad range")
+
+                with sess["lock"]:
+                    # checked under the lock _fast_fail uses, so no file is created after an abort
+                    if sess["failed"]:
+                        raise ConnectionAbortedError("transfer aborted")
+                    fs = sess["files"].get(index)
+                    if fs is None:
+                        downloads_path = Path.home() / "Downloads"
+                        downloads_path.mkdir(parents=True, exist_ok=True)
+                        with self.fast_lock:
+                            path = self.unique_path(downloads_path, self.sanitize_filename(name))
+                            open(path, "wb").close()
+                        fs = {"path": path, "size": size, "received": 0, "done": False, "writers": 0}
+                        sess["files"][index] = fs
+                        self.after(0, self._log, f"↓ Incoming: {path.name} ({(size/1024/1024):.2f} MB)\n")
+                    fs["writers"] += 1
+
+                finished = False
+                try:
+                    self._fast_write_job(rfile, view, sess, fs, offset, length)
+                finally:
+                    # One locked decision (same lock as _fast_fail): the file is either
+                    # finished, or - if the session failed - deleted by its last writer.
+                    with sess["lock"]:
+                        fs["writers"] -= 1
+                        if not sess["failed"] and not fs["done"] and fs["received"] >= fs["size"]:
+                            fs["done"] = True
+                            sess["completed"] += 1
+                            finished = True
+                        orphan = sess["failed"] and not fs["done"] and fs["writers"] == 0
+                    if orphan:
+                        self._delete_partial(fs)  # last writer of an aborted file cleans up
+
+                if finished:
+                    self.after(0, self._log, f"✓ Saved: {fs['path'].name}\n")
+                elif sess["failed"]:
+                    raise ConnectionAbortedError("transfer aborted")
+                conn.sendall(b"OK\n")
+
+        except Exception as e:
+            if sess is not None:
+                self._fast_fail(sess)
+            self.after(0, self._log, f"⚠ Error: {e}\n")
+        finally:
+            hard_close(conn)
+            if conn in self.active_receive_sockets:
+                self.active_receive_sockets.remove(conn)
+            if sess is not None:
+                with self.fast_lock:
+                    sess["active"] -= 1
+                    last = sess["active"] == 0
+                if last:
+                    self._fast_check_abandoned(sess)
+
+    def _fast_write_job(self, rfile, view, sess, fs, offset, length):
+        with open(fs["path"], "r+b") as f:
+            f.seek(offset)
+            left = length
+            while left > 0:
+                if not self.server_running or sess["failed"]:
+                    raise ConnectionAbortedError("transfer stopped")
+                n = rfile.readinto(view[:min(BUFFER_SIZE, left)])
+                if not n:
+                    raise ConnectionError("connection closed mid-file")
+                f.write(view[:n])
+                left -= n
+                with sess["lock"]:
+                    fs["received"] += n
+                    sess["received"] += n
+                    received, sess_total = sess["received"], sess["total"]
+                now = time.monotonic()
+                if now - self.rx_last_ui >= UI_UPDATE_INTERVAL:
+                    self.rx_last_ui = now
+                    progress = received / sess_total if sess_total else 1.0
+                    speed = format_speed(received, now - sess["start"])
+                    self.after(0, self._set_receive_progress, progress,
+                               f"Receiving {fs['path'].name}: {int(progress * 100)}%   •   {speed}")
+
     def tcp_server(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -550,10 +961,20 @@ class SeamlessApp(ctk.CTk):
 
     @staticmethod
     def sanitize_filename(raw):
-        """Strip any path the sender put in the name so files can't escape Downloads."""
+        """Keep the sender's file name as-is where the OS allows it. Only the folder part is
+        dropped (so files can't escape Downloads) and, on Windows, the characters Windows
+        forbids are replaced with '_'."""
         name = raw.replace("\\", "/").split("/")[-1]
-        name = "".join(c for c in name if c >= " " and c not in '<>:"|?*').strip().lstrip(".")
-        return name[:200] or "received_file"
+        name = "".join(c for c in name if c >= " ")
+        if os.name == "nt":
+            name = "".join("_" if c in '<>:"|?*' else c for c in name).rstrip(" .")
+        name = name.strip()
+        if not name.strip("."):
+            return "received_file"  # empty, "." or ".."
+        if len(name) > 200:  # shorten the name but keep the extension
+            stem, dot, ext = name.rpartition(".")
+            name = (stem[:200 - len(ext) - 1] + "." + ext) if dot and stem and len(ext) <= 20 else name[:200]
+        return name
 
     @staticmethod
     def unique_path(folder, filename):

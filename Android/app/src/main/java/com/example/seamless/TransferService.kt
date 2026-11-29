@@ -81,6 +81,7 @@ class TransferService : Service() {
                 .setContentTitle(title)
                 .setContentText(text)
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(true) // many files in a row: alert once, then just update
                 .setContentIntent(openAppIntent(context))
                 .build()
             try {
@@ -104,6 +105,7 @@ class TransferService : Service() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lowLatencyLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -121,11 +123,20 @@ class TransferService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        // Android 10+: low-latency mode turns Wi-Fi power-save off while the app is on
+        // screen (the high-perf lock above covers the screen-off case).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            lowLatencyLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Seamless::WifiLowLatency").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
 
         // Keep the notification in sync (Android drops updates sent faster than ~5/s).
         scope.launch {
             TransferManager.notice.collect { n ->
-                if (n != null) {
+                // serviceNeeded check: never re-post the ongoing notification after we stopped
+                if (n != null && TransferManager.serviceNeeded.value) {
                     try {
                         NotificationManagerCompat.from(this@TransferService).notify(ONGOING_ID, buildOngoing(n))
                     } catch (_: SecurityException) { }
@@ -171,6 +182,7 @@ class TransferService : Service() {
         scope.cancel()
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) { }
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) { }
+        try { if (lowLatencyLock?.isHeld == true) lowLatencyLock?.release() } catch (_: Exception) { }
         super.onDestroy()
     }
 

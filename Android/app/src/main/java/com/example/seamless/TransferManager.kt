@@ -7,6 +7,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -17,6 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,12 +28,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -40,15 +43,24 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
 
 /** A file picked by the user, resolved once (name/size lookups are slow ContentResolver queries). */
-data class PickedFile(val uri: Uri, val name: String, val size: Long)
+data class PickedFile(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    /** False for pipe-like sources (e.g. some cloud providers) that can't be opened at an offset. */
+    val seekable: Boolean = true,
+)
 
 sealed class SendState {
     object Idle : SendState()
     object Running : SendState()
-    data class Done(val count: Int) : SendState()
+    data class Done(val count: Int, val summary: String = "") : SendState()
     data class Failed(val message: String) : SendState()
     object Cancelled : SendState()
 
@@ -70,7 +82,7 @@ object TransferManager {
     const val TCP_PORT = 5001
     const val SEPARATOR = "<SEPARATOR>"
 
-    private const val IO_BUFFER = 512 * 1024
+    private const val IO_BUFFER = 1024 * 1024
     private const val UI_UPDATE_MS = 100L
     /** In the background, stop receive mode this long after the last file finished. */
     private const val BG_STOP_AFTER_TRANSFER_MS = 5_000L
@@ -85,6 +97,7 @@ object TransferManager {
     val sendState = MutableStateFlow<SendState>(SendState.Idle)
     val overallProgress = MutableStateFlow(0f)
     val fileProgress = MutableStateFlow<List<Float>>(emptyList())
+    val sendSpeed = MutableStateFlow("")
 
     // ---- Receive state ----
     val isReceiving = MutableStateFlow(false)
@@ -107,12 +120,14 @@ object TransferManager {
 
     private var sendJob: Job? = null
     @Volatile private var activeSendSocket: Socket? = null
+    @Volatile private var activeFastSender: FastProtocol.Sender? = null
 
     private var receiveJob: Job? = null
     @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var fastServerSocket: ServerSocket? = null
     private val incomingSockets = Collections.synchronizedSet(HashSet<Socket>())
     private val activeIncoming = AtomicInteger(0)
-    @Volatile private var receivedThisSession = 0
+    private val receivedThisSession = AtomicInteger(0)
 
     fun init(context: Context) {
         if (::app.isInitialized) return
@@ -223,74 +238,89 @@ object TransferManager {
     // Sending
     // =====================================================================
 
-    /** Starts sending. Sets [sendState] to Running synchronously. */
-    fun startSending(targetIp: String, targetName: String, files: List<PickedFile>) {
-        if (sendJob?.isActive == true) return
+    @Volatile private var currentSendToken: String? = null
+
+    /** True if [token] identifies the send this process is running / just finished. */
+    fun isCurrentSend(token: String) = token == currentSendToken
+
+    /**
+     * Starts the send identified by [token] (one token per Sending screen, kept across
+     * Activity re-creation). Calling it again with the same token does nothing, so a
+     * re-created screen re-attaches instead of restarting the transfer. A different,
+     * previous send that is still winding down is stopped and awaited first.
+     */
+    suspend fun startSending(token: String, targetIp: String, targetName: String, files: List<PickedFile>) {
+        if (token == currentSendToken) return
+        sendJob?.let { previous ->
+            cancelSending()
+            previous.join()
+        }
+        currentSendToken = token
         sendState.value = SendState.Running
         overallProgress.value = 0f
+        sendSpeed.value = ""
         fileProgress.value = List(files.size) { 0f }
         val title = "Sending to $targetName"
         notice.value = Notice(true, title, "Connecting…", 0)
         updateService()
 
         sendJob = scope.launch {
-            val totalBytes = files.sumOf { it.size }.coerceAtLeast(1L)
-            val progress = FloatArray(files.size)
-            var sentTotal = 0L
-            var lastUi = 0L
-            val buffer = ByteArray(IO_BUFFER)
+            val totalBytes = files.sumOf { it.size }
+            val perFile = AtomicLongArray(files.size)
+            val sentTotal = AtomicLong(0)
+            val lastUi = AtomicLong(0)
+            val start = SystemClock.elapsedRealtime()
 
-            fun publish(index: Int, force: Boolean = false) {
+            fun publish(force: Boolean = false) {
                 val now = SystemClock.uptimeMillis()
-                if (!force && now - lastUi < UI_UPDATE_MS) return
-                lastUi = now
-                val overall = sentTotal.toFloat() / totalBytes
-                fileProgress.value = progress.toList()
+                val prev = lastUi.get()
+                if (!force && (now - prev < UI_UPDATE_MS || !lastUi.compareAndSet(prev, now))) return
+                val sent = sentTotal.get()
+                val overall = if (totalBytes > 0) sent.toFloat() / totalBytes else 1f
+                fileProgress.value = files.indices.map { i ->
+                    if (files[i].size > 0) perFile.get(i).toFloat() / files[i].size else 1f
+                }
                 overallProgress.value = overall
-                notice.value = Notice(
+                val speed = formatSpeed(sent, SystemClock.elapsedRealtime() - start)
+                sendSpeed.value = speed
+                if (sendJob?.isCancelled != true) notice.value = Notice(
                     true, title,
-                    "${files[index].name} (${index + 1}/${files.size})",
+                    "${formatSize(sent)} of ${formatSize(totalBytes)}  •  $speed",
                     (overall * 100).toInt(),
                 )
             }
+            val onBytes = { index: Int, n: Long ->
+                perFile.addAndGet(index, n)
+                sentTotal.addAndGet(n)
+                publish()
+            }
 
             try {
-                files.forEachIndexed { index, file ->
-                    ensureActive()
-                    Socket().use { socket ->
-                        activeSendSocket = socket
-                        socket.connect(InetSocketAddress(targetIp, TCP_PORT), 5000)
-                        socket.soTimeout = 15000
-                        val out = socket.getOutputStream()
-                        out.write("${sanitizeFileName(file.name)}$SEPARATOR${file.size}\n".toByteArray(Charsets.UTF_8))
-
-                        val input = app.contentResolver.openInputStream(file.uri)
-                            ?: throw IOException("Cannot open ${file.name}")
-                        input.use { stream ->
-                            var fileSent = 0L
-                            while (true) {
-                                ensureActive()
-                                val n = stream.read(buffer)
-                                if (n < 0) break
-                                out.write(buffer, 0, n)
-                                fileSent += n
-                                sentTotal += n
-                                progress[index] = if (file.size > 0) fileSent.toFloat() / file.size else 1f
-                                publish(index)
-                            }
-                        }
-                        out.flush()
-                    }
-                    progress[index] = 1f
-                    publish(index, force = true)
+                val sender = FastProtocol.Sender(
+                    host = targetIp,
+                    files = files.map { FastProtocol.FileInfo(sanitizeFileName(it.name), it.size, it.seekable) },
+                    openAt = { i, offset -> openAt(files[i].uri, offset) },
+                    onBytes = onBytes,
+                )
+                // Registered before the (blocking) probe so a Cancel during the probe is honoured.
+                activeFastSender = sender
+                val fast = FastProtocol.probe(targetIp)
+                ensureActive()
+                if (fast) {
+                    // Receiver speaks the parallel protocol.
+                    sender.run()
+                } else {
+                    sendLegacy(targetIp, files, onBytes)
                 }
-                sendState.value = SendState.Done(files.size)
+                publish(force = true)
+                val elapsed = SystemClock.elapsedRealtime() - start
+                val summary = "${formatSize(totalBytes)} in ${"%.1f".format(elapsed / 1000.0)} s " +
+                    "(${formatSpeed(totalBytes, elapsed)})"
+                sendState.value = SendState.Done(files.size, summary)
                 val what = if (files.size == 1) files[0].name else "${files.size} files"
-                TransferService.postCompleted(app, sending = true, "Sent to $targetName", what)
-            } catch (e: CancellationException) {
-                sendState.value = SendState.Cancelled
+                TransferService.postCompleted(app, sending = true, "Sent to $targetName", "$what • $summary")
             } catch (e: Exception) {
-                if (!isActive) {
+                if (e is CancellationException || e is FastProtocol.CancelledException || !isActive) {
                     sendState.value = SendState.Cancelled
                 } else {
                     val msg = e.message ?: "Unknown error"
@@ -299,14 +329,71 @@ object TransferManager {
                 }
             } finally {
                 activeSendSocket = null
+                activeFastSender = null
                 sendJob = null
                 updateService()
             }
         }
     }
 
+    /** Original protocol (one connection per file, port 5001) for older receivers. */
+    private suspend fun sendLegacy(targetIp: String, files: List<PickedFile>, onBytes: (Int, Long) -> Unit) {
+        val buffer = ByteArray(IO_BUFFER)
+        files.forEachIndexed { index, file ->
+            currentCoroutineContext().ensureActive()
+            Socket().use { socket ->
+                activeSendSocket = socket
+                socket.connect(InetSocketAddress(targetIp, TCP_PORT), 5000)
+                socket.soTimeout = 15000
+                val out = socket.getOutputStream()
+                out.write("${sanitizeFileName(file.name)}$SEPARATOR${file.size}\n".toByteArray(Charsets.UTF_8))
+                val input = app.contentResolver.openInputStream(file.uri)
+                    ?: throw IOException("Cannot open ${file.name}")
+                input.use { stream ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = stream.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        onBytes(index, n.toLong())
+                    }
+                }
+                out.flush()
+            }
+        }
+    }
+
+    /** Open a picked file positioned at [offset] (needed for parallel chunks). */
+    private fun openAt(uri: Uri, offset: Long): InputStream {
+        val resolver = app.contentResolver
+        if (offset == 0L) return resolver.openInputStream(uri) ?: throw IOException("Cannot open file")
+        try {
+            val pfd = resolver.openFileDescriptor(uri, "r") ?: throw IOException("Cannot open file")
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            try {
+                stream.channel.position(offset)
+                return stream
+            } catch (e: Exception) {
+                stream.close()
+                throw e
+            }
+        } catch (_: Exception) {
+            // Not seekable (some cloud/document providers): skip forward instead.
+            val stream = resolver.openInputStream(uri) ?: throw IOException("Cannot open file")
+            var left = offset
+            while (left > 0) {
+                val skipped = stream.skip(left)
+                if (skipped > 0) left -= skipped
+                else if (stream.read() >= 0) left -= 1
+                else { stream.close(); throw IOException("File is shorter than expected") }
+            }
+            return stream
+        }
+    }
+
     fun cancelSending() {
         sendJob?.cancel()
+        activeFastSender?.cancel()
         try { activeSendSocket?.close() } catch (_: Exception) { } // unblock a pending write
     }
 
@@ -319,63 +406,100 @@ object TransferManager {
     // Receiving
     // =====================================================================
 
-    @Synchronized
+    private val receiveLock = Any()
+    private val fileNameLock = Any()
+    private val serviceLock = Any()
+
     fun startReceiving() {
-        if (isReceiving.value) return
-        isReceiving.value = true
-        receivedThisSession = 0
-        receiveProgress.value = 0f
-        transferStatus.value = "Standing by..."
-        acquireDiscoveryLock()
-        setReadyNotice()
-        updateService()
+        synchronized(receiveLock) {
+            if (isReceiving.value) return
+            isReceiving.value = true
+            receivedThisSession.set(0)
+            receiveProgress.value = 0f
+            transferStatus.value = "Standing by..."
+            acquireDiscoveryLock()
+            setReadyNotice()
+            updateService()
 
-        receiveJob = scope.launch {
-            val server = try {
-                ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(TCP_PORT))
+            receiveJob = scope.launch {
+                val legacyServer = openServer(TCP_PORT) ?: run { stopReceiving(); return@launch }
+                val fastServer = openServer(FastProtocol.PORT) // optional: old senders only need 5001
+                serverSocket = legacyServer
+                fastServerSocket = fastServer
+                // stopReceiving() may have run while we were binding (before these fields were
+                // set), in which case nobody else would close the sockets.
+                if (!isActive) {
+                    try { legacyServer.close() } catch (_: Exception) { }
+                    try { fastServer?.close() } catch (_: Exception) { }
+                    return@launch
                 }
-            } catch (e: Exception) {
-                addLog("⚠ Could not open port $TCP_PORT: ${e.message}")
-                stopReceiving()
-                return@launch
-            }
-            serverSocket = server
 
-            launch { // announce ourselves
-                while (isActive) {
-                    sendBroadcast("HERE:$username")
-                    delay(2000)
+                launch { // announce ourselves
+                    while (isActive) {
+                        sendBroadcast("HERE:$username")
+                        delay(2000)
+                    }
                 }
-            }
-            launch { backgroundIdleWatchdog() }
-
-            try {
-                while (isActive) {
-                    val client = server.accept()
-                    launch { handleIncoming(client) }
+                launch { backgroundIdleWatchdog() }
+                if (fastServer != null) {
+                    launch { acceptLoop(fastServer) { fastReceiver.handleConnection(it) } }
                 }
-            } catch (_: Exception) {
-                // server socket closed by stopReceiving()
-            } finally {
-                try { server.close() } catch (_: Exception) { }
+                acceptLoop(legacyServer) { handleIncoming(it) }
             }
         }
     }
 
-    @Synchronized
-    fun stopReceiving() {
-        if (!isReceiving.value) return
-        isReceiving.value = false
-        receiveJob?.cancel()
-        receiveJob = null
-        try { serverSocket?.close() } catch (_: Exception) { }
-        serverSocket = null
-        synchronized(incomingSockets) {
-            incomingSockets.forEach { try { it.close() } catch (_: Exception) { } }
-            incomingSockets.clear()
+    private fun openServer(port: Int): ServerSocket? = try {
+        ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(port), 16)
         }
+    } catch (e: Exception) {
+        addLog("⚠ Could not open port $port: ${e.message}")
+        null
+    }
+
+    private suspend fun acceptLoop(server: ServerSocket, handler: (Socket) -> Unit) = coroutineScope {
+        try {
+            while (isActive) {
+                val client = server.accept()
+                launch {
+                    activeIncoming.incrementAndGet()
+                    incomingSockets.add(client)
+                    try {
+                        handler(client)
+                    } finally {
+                        try { client.close() } catch (_: Exception) { }
+                        incomingSockets.remove(client)
+                        if (activeIncoming.decrementAndGet() == 0 && isReceiving.value) setReadyNotice()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // server socket closed by stopReceiving()
+        } finally {
+            try { server.close() } catch (_: Exception) { }
+        }
+    }
+
+    fun stopReceiving() {
+        synchronized(receiveLock) {
+            if (!isReceiving.value) return
+            isReceiving.value = false
+            receiveJob?.cancel()
+            receiveJob = null
+            try { serverSocket?.close() } catch (_: Exception) { }
+            try { fastServerSocket?.close() } catch (_: Exception) { }
+            serverSocket = null
+            fastServerSocket = null
+            synchronized(incomingSockets) {
+                incomingSockets.forEach { try { it.close() } catch (_: Exception) { } }
+                incomingSockets.clear()
+            }
+        }
+        // Outside receiveLock: abortAll() takes the receiver's session locks, which receiver
+        // threads hold while creating files — never hold both in opposite order.
+        fastReceiver.abortAll()
         releaseDiscoveryLock()
         updateService()
     }
@@ -390,6 +514,7 @@ object TransferManager {
     fun onTaskRemoved() {
         appInForeground = false
         if (activeIncoming.get() == 0) stopReceiving()
+        // otherwise the background watchdog stops receive mode once the transfer is done
     }
 
     private suspend fun backgroundIdleWatchdog() {
@@ -401,7 +526,7 @@ object TransferManager {
                 idleSince = now
                 continue
             }
-            val limit = if (receivedThisSession > 0) BG_STOP_AFTER_TRANSFER_MS else BG_STOP_WHILE_WAITING_MS
+            val limit = if (receivedThisSession.get() > 0) BG_STOP_AFTER_TRANSFER_MS else BG_STOP_WHILE_WAITING_MS
             if (now - idleSince >= limit) {
                 stopReceiving()
                 return
@@ -410,18 +535,71 @@ object TransferManager {
     }
 
     private fun setReadyNotice() {
-        val text = if (receivedThisSession > 0) {
-            "Received $receivedThisSession file(s) • visible as $username"
+        val received = receivedThisSession.get()
+        val text = if (received > 0) {
+            "Received $received file(s) • visible as $username"
         } else {
             "Visible as $username"
         }
         notice.value = Notice(false, "Ready to receive files", text, -1)
     }
 
+    // ---- Parallel (v2) receiving ----
+
+    private val rxLastUi = AtomicLong(0)
+    @Volatile private var rxSession = ""
+    @Volatile private var rxSessionStart = 0L
+
+    private val fastReceiver by lazy {
+        FastProtocol.Receiver(
+            openSink = { name, _ -> openSink(sanitizeFileName(name)) },
+            keepGoing = { isReceiving.value },
+            listener = object : FastProtocol.Listener {
+                override fun onFileStarted(name: String, size: Long) {
+                    addLog("↓ Incoming: ${sanitizeFileName(name)} (${formatSize(size)})")
+                }
+
+                override fun onBytes(session: String, bytes: Long, sessionReceived: Long, sessionTotal: Long, currentName: String) {
+                    if (session != rxSession) {
+                        rxSession = session
+                        rxSessionStart = SystemClock.elapsedRealtime()
+                    }
+                    val done = sessionReceived >= sessionTotal
+                    val now = SystemClock.uptimeMillis()
+                    val prev = rxLastUi.get()
+                    if (!done && (now - prev < UI_UPDATE_MS || !rxLastUi.compareAndSet(prev, now))) return
+                    val elapsed = SystemClock.elapsedRealtime() - rxSessionStart
+                    val p = if (sessionTotal > 0) sessionReceived.toFloat() / sessionTotal else 1f
+                    val pct = (p * 100).toInt()
+                    val speed = formatSpeed(sessionReceived, elapsed)
+                    receiveProgress.value = p
+                    if (done) {
+                        transferStatus.value = "Transfer Complete — ${formatSize(sessionTotal)} in " +
+                            "${"%.1f".format(elapsed / 1000.0)} s ($speed)"
+                    } else {
+                        transferStatus.value = "Receiving: $pct%  •  $speed"
+                        if (isReceiving.value) notice.value = Notice(false, "Receiving $currentName", "$pct%  •  $speed", pct)
+                    }
+                }
+
+                override fun onFileSaved(displayName: String) {
+                    receivedThisSession.incrementAndGet()
+                    addLog("✓ Saved to Downloads: $displayName")
+                    TransferService.postCompleted(app, sending = false, "File received", "$displayName saved to Downloads")
+                }
+
+                override fun onError(message: String) {
+                    addLog("⚠ Error: $message")
+                    transferStatus.value = "Transfer failed"
+                }
+            },
+        )
+    }
+
+    // ---- Original (v1) receiving: one file per connection on port 5001 ----
+
     private fun handleIncoming(client: Socket) {
-        activeIncoming.incrementAndGet()
-        incomingSockets.add(client)
-        var sink: Sink? = null
+        var sink: FastProtocol.Sink? = null
         var name = "file"
         try {
             client.soTimeout = 15000
@@ -435,31 +613,30 @@ object TransferManager {
             addLog("↓ Incoming: $name (${formatSize(size)})")
             receiveProgress.value = 0f
             transferStatus.value = "Receiving $name: 0%"
-            notice.value = Notice(false, "Receiving $name", "0% of ${formatSize(size)}", 0)
+            if (isReceiving.value) notice.value = Notice(false, "Receiving $name", "0% of ${formatSize(size)}", 0)
 
             val target = openSink(name)
             sink = target
             var received = 0L
             var lastUi = 0L
+            val start = SystemClock.elapsedRealtime()
             val buffer = ByteArray(IO_BUFFER)
-            // Big buffered writes: Android 11+ storage goes through FUSE, where small writes are very slow.
-            BufferedOutputStream(target.stream, IO_BUFFER).use { out ->
-                while (received < size && isReceiving.value) {
-                    val want = minOf(buffer.size.toLong(), size - received).toInt()
-                    val n = input.read(buffer, 0, want)
-                    if (n < 0) break
-                    out.write(buffer, 0, n)
-                    received += n
+            while (received < size && isReceiving.value) {
+                val want = minOf(buffer.size.toLong(), size - received).toInt()
+                val n = input.read(buffer, 0, want)
+                if (n < 0) break
+                target.write(received, buffer, 0, n)
+                received += n
 
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastUi >= UI_UPDATE_MS) {
-                        lastUi = now
-                        val p = received.toFloat() / size
-                        val pct = (p * 100).toInt()
-                        receiveProgress.value = p
-                        transferStatus.value = "Receiving $name: $pct%"
-                        notice.value = Notice(false, "Receiving $name", "$pct% of ${formatSize(size)}", pct)
-                    }
+                val now = SystemClock.uptimeMillis()
+                if (now - lastUi >= UI_UPDATE_MS) {
+                    lastUi = now
+                    val p = received.toFloat() / size
+                    val pct = (p * 100).toInt()
+                    val speed = formatSpeed(received, SystemClock.elapsedRealtime() - start)
+                    receiveProgress.value = p
+                    transferStatus.value = "Receiving $name: $pct%  •  $speed"
+                    if (isReceiving.value) notice.value = Notice(false, "Receiving $name", "$pct%  •  $speed", pct)
                 }
             }
             if (!isReceiving.value) throw CancellationException("Receiving stopped")
@@ -467,7 +644,7 @@ object TransferManager {
 
             target.commit()
             sink = null
-            receivedThisSession++
+            receivedThisSession.incrementAndGet()
             receiveProgress.value = 1f
             transferStatus.value = "Transfer Complete"
             addLog("✓ Saved to Downloads: ${target.displayName}")
@@ -479,9 +656,6 @@ object TransferManager {
             }
         } finally {
             sink?.abort()
-            try { client.close() } catch (_: Exception) { }
-            incomingSockets.remove(client)
-            if (activeIncoming.decrementAndGet() == 0 && isReceiving.value) setReadyNotice()
         }
     }
 
@@ -498,20 +672,11 @@ object TransferManager {
 
     // ---- Where received files go ----
 
-    private class Sink(
-        val stream: OutputStream,
-        val displayName: String,
-        private val onCommit: () -> Unit,
-        private val onAbort: () -> Unit,
-    ) {
-        fun commit() = onCommit()
-        fun abort() {
-            try { stream.close() } catch (_: Exception) { }
-            try { onAbort() } catch (_: Exception) { }
-        }
-    }
-
-    private fun openSink(name: String): Sink {
+    /**
+     * A random-access file in Downloads. Writes are positional, so several parallel
+     * connections can fill different parts of the same file.
+     */
+    private fun openSink(name: String): FastProtocol.Sink {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Scoped storage: no permission needed, and duplicates get " (1)" etc. automatically.
             val resolver = app.contentResolver
@@ -520,17 +685,30 @@ object TransferManager {
                 put(MediaStore.Downloads.MIME_TYPE, mimeTypeFor(name))
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Could not create file in Downloads")
-            val stream = resolver.openOutputStream(uri, "w")
-                ?: run { resolver.delete(uri, null, null); throw IOException("Could not open file in Downloads") }
+            var uri = try { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null }
+            if (uri == null && name.startsWith(".")) {
+                // Some devices refuse hidden (dot-prefixed) names in Downloads.
+                values.put(MediaStore.Downloads.DISPLAY_NAME, "_" + name.drop(1))
+                uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }
+            if (uri == null) throw IOException("Could not create file in Downloads")
+            val pfd = try {
+                resolver.openFileDescriptor(uri, "rw") ?: throw IOException("Could not open file in Downloads")
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
             val displayName = try {
                 resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
                     if (c.moveToFirst()) c.getString(0) else null
                 }
             } catch (_: Exception) { null } ?: name
-            return Sink(
-                stream, displayName,
+            // AutoCloseOutputStream owns the descriptor: closing the channel closes it exactly
+            // once (closing both a FileOutputStream(fd) and the pfd would double-close the fd).
+            val channel = ParcelFileDescriptor.AutoCloseOutputStream(pfd).channel
+            return ChannelSink(
+                channel, displayName,
+                close = { },
                 onCommit = {
                     resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
                 },
@@ -540,12 +718,47 @@ object TransferManager {
             @Suppress("DEPRECATION")
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             dir.mkdirs()
-            val file = uniqueFile(dir, name)
-            return Sink(
-                FileOutputStream(file), file.name,
+            val file = synchronized(fileNameLock) { uniqueFile(dir, name).also { it.createNewFile() } }
+            val raf = RandomAccessFile(file, "rw")
+            return ChannelSink(
+                raf.channel, file.name,
+                close = { raf.close() },
                 onCommit = { MediaScannerConnection.scanFile(app, arrayOf(file.absolutePath), null, null) },
                 onAbort = { file.delete() },
             )
+        }
+    }
+
+    private class ChannelSink(
+        private val channel: FileChannel,
+        override val displayName: String,
+        private val close: () -> Unit,
+        private val onCommit: () -> Unit,
+        private val onAbort: () -> Unit,
+    ) : FastProtocol.Sink {
+        private val closed = AtomicBoolean(false)
+
+        override fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+            val bb = ByteBuffer.wrap(buffer, offset, length)
+            var pos = position
+            while (bb.hasRemaining()) pos += channel.write(bb, pos)
+        }
+
+        private fun closeOnce() {
+            if (closed.compareAndSet(false, true)) {
+                try { channel.close() } catch (_: Exception) { }
+                try { close() } catch (_: Exception) { }
+            }
+        }
+
+        override fun commit() {
+            closeOnce()
+            onCommit()
+        }
+
+        override fun abort() {
+            closeOnce()
+            try { onAbort() } catch (_: Exception) { }
         }
     }
 
@@ -569,14 +782,16 @@ object TransferManager {
     // =====================================================================
 
     private fun updateService() {
-        val needed = sendJob?.isActive == true || sendState.value == SendState.Running || isReceiving.value
-        // Prefer showing an active send over the receive "waiting" notice.
-        if (!needed) notice.value = null
-        else if (sendState.value != SendState.Running && isReceiving.value && activeIncoming.get() == 0) setReadyNotice()
+        synchronized(serviceLock) {
+            val needed = sendJob?.isActive == true || sendState.value == SendState.Running || isReceiving.value
+            // Prefer showing an active send over the receive "waiting" notice.
+            if (!needed) notice.value = null
+            else if (sendState.value != SendState.Running && isReceiving.value && activeIncoming.get() == 0) setReadyNotice()
 
-        val wasNeeded = _serviceNeeded.value
-        _serviceNeeded.value = needed
-        if (needed && !wasNeeded) TransferService.start(app)
+            val wasNeeded = _serviceNeeded.value
+            _serviceNeeded.value = needed
+            if (needed && !wasNeeded) TransferService.start(app)
+        }
     }
 
     private fun addLog(msg: String) {
@@ -584,15 +799,31 @@ object TransferManager {
     }
 
     /** Strip paths and characters that would break the header or escape the Downloads folder. */
+    /**
+     * Keep the sender's file name where possible. The folder part is dropped (so files can't
+     * escape Downloads) and characters Android's shared storage rejects become '_'.
+     */
     fun sanitizeFileName(raw: String): String {
-        val base = raw.substringAfterLast('/').substringAfterLast('\\')
-        val cleaned = base
+        var name = raw.substringAfterLast('/').substringAfterLast('\\')
             .replace(SEPARATOR, "_")
-            .filter { it >= ' ' && it !in "<>:\"|?*" }
+            .filter { it >= ' ' }
+            .map { if (it in "<>:\"|?*") '_' else it }
+            .joinToString("")
             .trim()
-            .trimStart('.')
-            .take(200)
-        return cleaned.ifEmpty { "received_file" }
+        if (name.trim('.').isEmpty()) return "received_file" // empty, "." or ".."
+        if (name.length > 200) { // shorten but keep the extension
+            val ext = name.substringAfterLast('.', "")
+            val stem = name.substringBeforeLast('.', name)
+            name = if (ext.isNotEmpty() && stem.isNotEmpty() && ext.length <= 20) {
+                stem.take(200 - ext.length - 1) + "." + ext
+            } else name.take(200)
+        }
+        return name
+    }
+
+    fun formatSpeed(bytes: Long, elapsedMs: Long): String {
+        if (elapsedMs <= 0) return ""
+        return "%.1f MB/s".format(bytes / (1024.0 * 1024.0) / (elapsedMs / 1000.0))
     }
 
     fun formatSize(bytes: Long): String = when {
@@ -634,7 +865,11 @@ object TransferManager {
             } catch (_: Exception) { 0L }
         }
         val finalName = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-        return PickedFile(uri, finalName, size)
+        // Pipes/streams report statSize = -1; only real files can be read from an offset.
+        val seekable = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize >= 0 } ?: false
+        } catch (_: Exception) { false }
+        return PickedFile(uri, finalName, size, seekable)
     }
 
     fun getLocalIps(): List<String> {

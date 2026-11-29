@@ -14,8 +14,8 @@ android {
         // Android 5.0+. (Was 26 / Android 8.0, which locked out older phones.)
         minSdk = 21
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.1.4"
+        versionCode = 3
+        versionName = "1.0.2"
     }
 
     // The release APK used to be built UNSIGNED (no signingConfig), and Android refuses
@@ -74,4 +74,6 @@ dependencies {
     // Navigation and Coroutines
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    testImplementation("junit:junit:4.13.2")
 }

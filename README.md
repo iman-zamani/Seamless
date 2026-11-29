@@ -41,7 +41,7 @@ Pre-compiled binaries are available for all major platforms. You can download th
 
   * **Local Network Only:** Transfers occur strictly over LAN; no data leaves the local subnet.
   * **Discovery:** Uses UDP broadcasting to locate devices without manual IP entry.
-  * **Transport:** Uses raw TCP sockets with 64KB buffers for data streaming.
+  * **Transport:** Sends over 4 parallel TCP connections (large files are split into chunks), falling back to a single connection for older versions.
   * **Cross-Platform:** Python/CustomTkinter (Desktop) and Kotlin (Android) clients are fully interoperable.
 
 ---

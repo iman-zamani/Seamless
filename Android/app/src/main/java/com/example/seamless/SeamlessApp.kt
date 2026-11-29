@@ -1,5 +1,6 @@
 package com.example.seamless
 
+import android.app.Activity
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -252,14 +254,28 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
     val context = LocalContext.current
     val overallProgress by TransferManager.overallProgress.collectAsState()
     val fileProgress by TransferManager.fileProgress.collectAsState()
+    val speed by TransferManager.sendSpeed.collectAsState()
     val files = remember { globalSelectedFiles }
 
+    // One token per visit to this screen, kept across Activity re-creation, so a re-created
+    // screen re-attaches to its transfer instead of starting it over.
+    val token = rememberSaveable { java.util.UUID.randomUUID().toString() }
+    var launched by rememberSaveable { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        TransferManager.startSending(ip, name, files)
+        if (launched && !TransferManager.isCurrentSend(token)) {
+            // Restored after the app process was killed: the transfer is gone; don't resend.
+            Toast.makeText(context, "The transfer was interrupted", Toast.LENGTH_LONG).show()
+            navController.popBackStack("menu", false)
+            return@LaunchedEffect
+        }
+        launched = true
+        TransferManager.startSending(token, ip, name, files)
         // Wait for this send to finish (works even if the app was in the background meanwhile).
         when (val result = TransferManager.sendState.first { it.isFinished }) {
             is SendState.Done -> {
-                Toast.makeText(context, "All files sent successfully!", Toast.LENGTH_SHORT).show()
+                val details = if (result.summary.isNotEmpty()) "\n${result.summary}" else ""
+                Toast.makeText(context, "All files sent successfully!$details", Toast.LENGTH_LONG).show()
                 globalSelectedFiles = emptyList()
                 navController.popBackStack("menu", false)
             }
@@ -267,7 +283,12 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
                 Toast.makeText(context, "Error: ${result.message}", Toast.LENGTH_LONG).show()
                 navController.popBackStack("select_device", false)
             }
-            else -> { /* cancelled: the cancel handler already navigated */ }
+            else -> {
+                // Cancelled. (If the on-screen Cancel/Back was used, this screen is already
+                // gone and this code never runs; so this is a cancel from the notification.)
+                Toast.makeText(context, "Transfer cancelled", Toast.LENGTH_SHORT).show()
+                navController.popBackStack("menu", false)
+            }
         }
         TransferManager.acknowledgeSend()
     }
@@ -280,7 +301,10 @@ fun SendingProgressScreen(ip: String, name: String, navController: androidx.navi
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Sending to $name...", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextColor)
-        Text("Total Progress: ${(overallProgress * 100).toInt()}%", color = MutedText)
+        Text(
+            "Total Progress: ${(overallProgress * 100).toInt()}%" + if (speed.isNotEmpty()) "   •   $speed" else "",
+            color = MutedText
+        )
         LinearProgressIndicator(progress = overallProgress, color = PrimaryPurple, trackColor = Color(0xFF222222), modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp))
 
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF111111)).padding(10.dp)) {
@@ -309,6 +333,7 @@ fun ReceiveScreen() {
     val receiving by TransferManager.isReceiving.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val ips = remember { TransferManager.getLocalIps() }
+    val context = LocalContext.current
 
     // Receive mode is on while this screen is shown. If it was auto-stopped in the
     // background (after a transfer finished), it restarts when the user comes back.
@@ -319,7 +344,13 @@ fun ReceiveScreen() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            TransferManager.stopReceiving()
+            if ((context as? Activity)?.isFinishing == true) {
+                // App is closing (e.g. swiped away): don't cut off a transfer in progress;
+                // receive mode stops by itself once it's idle.
+                TransferManager.onTaskRemoved()
+            } else {
+                TransferManager.stopReceiving() // user navigated away from this screen
+            }
         }
     }
 
@@ -336,6 +367,13 @@ fun ReceiveScreen() {
 
         LinearProgressIndicator(progress = overallProgress, color = PrimaryPurple, trackColor = Color(0xFF222222), modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp))
         Text(status, color = TextColor)
+        if (!receiving) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = { TransferManager.startReceiving() },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryPurple)
+            ) { Text("Resume receiving") }
+        }
 
         LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 20.dp).background(Color(0xFF111111)).border(1.dp, Color(0xFF333333)).padding(10.dp)) {
             items(logs) { log -> Text(log, color = MutedText, fontSize = 14.sp) }
